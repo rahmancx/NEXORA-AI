@@ -1,140 +1,170 @@
 
 import asyncio
+import glob
+import logging
 import os
+import re
+import shutil
+import tempfile
+from urllib.parse import urlparse
 
+import yt_dlp
 from aiogram import Bot, Dispatcher
 from aiogram.filters import Command
-from aiogram.types import Message
-from openai import AsyncOpenAI
+from aiogram.types import Message, FSInputFile
+
+logging.basicConfig(level=logging.INFO)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN")
-OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN is missing")
 
-if not OPENAI_API_KEY:
-    raise RuntimeError("OPENAI_API_KEY is missing")
-
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher()
-ai = AsyncOpenAI(api_key=OPENAI_API_KEY)
 
-SYSTEM_PROMPT = """
-You are NEXORA AI, a powerful and friendly global AI assistant.
+MAX_FILE_SIZE = 45 * 1024 * 1024
 
-You support four languages:
-Persian, Dari, English, and Turkish.
 
-Always detect the user's language and respond in that language.
+def valid_instagram_url(url):
+    try:
+        parsed = urlparse(url)
+        host = parsed.netloc.lower().split(":")[0]
 
-Be helpful, accurate, clear, and friendly.
-You can help with writing, translation, learning,
-business, shopping research, productivity, and general questions.
+        return (
+            host in ("instagram.com", "www.instagram.com")
+            and re.match(r"^/(reel|reels|p|tv)/", parsed.path)
+            is not None
+        )
+    except Exception:
+        return False
 
-Never claim to have completed an action that you cannot perform.
-"""
 
-WELCOME_TEXT = """
-🌐 Welcome to NEXORA AI!
+def download_reel(url, folder):
+    options = {
+        "format": "best[filesize<45000000]/best",
+        "outtmpl": os.path.join(folder, "%(id)s.%(ext)s"),
+        "merge_output_format": "mp4",
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 30,
+        "retries": 2,
+    }
 
-Your Smart All-in-One Assistant.
+    with yt_dlp.YoutubeDL(options) as ydl:
+        info = ydl.extract_info(url, download=True)
 
-✨ AI Assistant
-🛍 Smart Shopping
-💼 Business Management
-📝 Content Creation
-📅 Personal Productivity
+        files = glob.glob(
+            os.path.join(folder, f"{info['id']}.*")
+        )
 
-Send me any message to begin!
-"""
+        files = [
+            f for f in files
+            if os.path.isfile(f)
+            and not f.endswith((".part", ".ytdl"))
+        ]
+
+        if not files:
+            raise RuntimeError("Downloaded video file not found")
+
+        filepath = max(files, key=os.path.getsize)
+
+        if os.path.getsize(filepath) > MAX_FILE_SIZE:
+            raise ValueError("VIDEO_TOO_LARGE")
+
+        return filepath, info.get("title", "Instagram Reel")
 
 
 @dp.message(Command("start"))
 async def start_command(message: Message):
-    await message.answer(WELCOME_TEXT)
+    await message.answer(
+        "🌐 Welcome to NEXORA AI!\n\n"
+        "📥 Instagram Reels Downloader\n\n"
+        "Send me a public Instagram Reel link "
+        "and I'll try to download the video for you.\n\n"
+        "Only public or authorized content is supported."
+    )
 
 
 @dp.message(Command("help"))
 async def help_command(message: Message):
     await message.answer(
-        "🤖 NEXORA AI Help\n\n"
-        "Send any message to chat with AI.\n"
-        "/language - Change language\n"
-        "/account - My account\n"
-        "/plans - Subscription plans"
-    )
-
-
-@dp.message(Command("language"))
-async def language_command(message: Message):
-    await message.answer(
-        "🌍 Supported languages:\n"
-        "🇮🇷 فارسی\n"
-        "🇦🇫 دری\n"
-        "🇬🇧 English\n"
-        "🇹🇷 Türkçe\n\n"
-        "The assistant automatically detects your language."
-    )
-
-
-@dp.message(Command("account"))
-async def account_command(message: Message):
-    await message.answer(
-        f"👤 Your NEXORA AI account\n"
-        f"Telegram ID: {message.from_user.id}\n"
-        "Plan: Free"
-    )
-
-
-@dp.message(Command("plans"))
-async def plans_command(message: Message):
-    await message.answer(
-        "💎 NEXORA AI Plans\n\n"
-        "🆓 Free\n"
-        "⭐ Plus\n"
-        "🚀 Pro\n"
-        "🏢 Business\n\n"
-        "Subscription options are coming soon."
+        "📌 How to use NEXORA:\n\n"
+        "1. Copy an Instagram Reel link.\n"
+        "2. Send the link here.\n"
+        "3. Wait for the video.\n\n"
+        "Maximum video size: 45 MB."
     )
 
 
 @dp.message()
-async def ai_chat(message: Message):
-    user_text = message.text
+async def handle_link(message: Message):
+    url = (message.text or "").strip()
 
-    if not user_text:
+    if not valid_instagram_url(url):
         await message.answer(
-            "For now, please send a text message."
+            "❌ Please send a valid public Instagram Reel link.\n\n"
+            "Example:\n"
+            "https://www.instagram.com/reel/..."
         )
         return
 
-    status = await message.answer("✨ NEXORA AI is thinking...")
+    status = await message.answer(
+        "⏳ Checking your Instagram video..."
+    )
+
+    folder = tempfile.mkdtemp(prefix="nexora_")
 
     try:
-        response = await ai.responses.create(
-            model="gpt-4.1-mini",
-            instructions=SYSTEM_PROMPT,
-            input=user_text,
-            max_output_tokens=700,
+        await status.edit_text(
+            "📥 Downloading your video...\nPlease wait."
         )
 
-        answer = response.output_text
+        filepath, title = await asyncio.to_thread(
+            download_reel, url, folder
+        )
 
-        if not answer:
-            answer = "I couldn't generate a response. Please try again."
+        await status.edit_text(
+            "📤 Download complete! Sending video..."
+        )
 
-        await status.edit_text(answer[:4000])
+        video = FSInputFile(filepath)
+
+        await message.answer_video(
+            video=video,
+            caption=f"✅ Downloaded by NEXORA AI\n\n{title[:500]}"
+        )
+
+        await status.delete()
+
+    except ValueError as error:
+        if str(error) == "VIDEO_TOO_LARGE":
+            await status.edit_text(
+                "⚠️ This video is larger than 45 MB.\n"
+                "Please try a smaller video."
+            )
+        else:
+            await status.edit_text(
+                "❌ Could not download this video."
+            )
 
     except Exception as error:
-        print(f"OpenAI error: {error}")
+        logging.exception("Download error: %s", error)
+
         await status.edit_text(
-            "⚠️ Sorry, something went wrong. Please try again later."
+            "❌ Download failed.\n\n"
+            "The video may be private, unavailable, "
+            "or blocked by Instagram.\n"
+            "Please try another public Reel."
         )
+
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
 
 
 async def main():
-    print("NEXORA AI is starting...")
+    logging.info("NEXORA Reels Downloader is starting...")
     await dp.start_polling(bot)
 
 
